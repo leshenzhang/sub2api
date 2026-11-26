@@ -1473,7 +1473,7 @@ func isAntigravityThinkingTierAlias(model string) bool {
 // requests on the corresponding base model's price card.
 func normalizeGeminiThinkingTierAlias(model string) string {
 	for _, baseModel := range []string{"gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash", "gemini-4-argon", "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"} {
-		for _, tier := range []string{"-xhigh", "-high", "-low", "-medium", "-tiered"} {
+		for _, tier := range []string{"-xhigh", "-high", "-low", "-medium", "-tiered", "-tiered-high", "-tiered-xhigh", "-sonar"} {
 			if model == baseModel+tier {
 				return baseModel
 			}
