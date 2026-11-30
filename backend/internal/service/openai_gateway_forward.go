@@ -711,31 +711,39 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			markPatchSet("service_tier", forcedTier)
 		}
 	}
+	if businessPromotionApplies(account, upstreamModel, time.Now()) {
+		rawTier = OpenAIFastTierPriority
+		markPatchSet("service_tier", rawTier)
+	}
 	if rawTier != "" {
 		if normTier := normalizedOpenAIServiceTierValue(rawTier); normTier != "" {
 			action, errMsg := s.evaluateOpenAIFastPolicy(ctx, account, upstreamModel, normTier)
-			switch action {
-			case BetaPolicyActionBlock:
-				msg := errMsg
-				if msg == "" {
-					msg = fmt.Sprintf("openai service_tier=%s is not allowed for model %s", normTier, upstreamModel)
-				}
-				blocked := &OpenAIFastBlockedError{Message: msg}
-				writeOpenAIFastPolicyBlockedResponse(c, blocked)
-				return nil, blocked
-			case BetaPolicyActionFilter:
+			if action != BetaPolicyActionBlock && (plusRejectsFastTier(account, normTier) || (action == OpenAIFastPolicyActionForcePriority && plusRejectsFastTier(account, OpenAIFastTierPriority))) {
 				markPatchDelete("service_tier")
-			case OpenAIFastPolicyActionForcePriority:
-				if rawTier != OpenAIFastTierPriority {
-					markPatchSet("service_tier", OpenAIFastTierPriority)
-				}
-			default:
-				if normTier != rawTier {
-					markPatchSet("service_tier", normTier)
+			} else {
+				switch action {
+				case BetaPolicyActionBlock:
+					msg := errMsg
+					if msg == "" {
+						msg = fmt.Sprintf("openai service_tier=%s is not allowed for model %s", normTier, upstreamModel)
+					}
+					blocked := &OpenAIFastBlockedError{Message: msg}
+					writeOpenAIFastPolicyBlockedResponse(c, blocked)
+					return nil, blocked
+				case BetaPolicyActionFilter:
+					markPatchDelete("service_tier")
+				case OpenAIFastPolicyActionForcePriority:
+					if rawTier != OpenAIFastTierPriority {
+						markPatchSet("service_tier", OpenAIFastTierPriority)
+					}
+				default:
+					if normTier != rawTier {
+						markPatchSet("service_tier", normTier)
+					}
 				}
 			}
 		}
-	} else if s.shouldForceOpenAIFastPriorityForMissingTier(ctx, account, upstreamModel) {
+	} else if s.shouldForceOpenAIFastPriorityForMissingTier(ctx, account, upstreamModel) && !plusRejectsFastTier(account, OpenAIFastTierPriority) {
 		markPatchSet("service_tier", OpenAIFastTierPriority)
 	}
 
