@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	"github.com/tidwall/gjson"
 )
 
 // Gemini 原生请求（/v1beta/models/{model}:generateContent 等）经 Antigravity 账号转发时，
@@ -21,7 +22,7 @@ import (
 // 选中的后缀在映射表里不存在时按 high → medium → low → tiered 的顺序降级到存在的变体。
 // 显式映射（裸名本身在 model_mapping 里）始终优先，行为与现在完全一致。
 
-var geminiThinkingVariantSuffixes = []string{"-low", "-medium", "-high", "-tiered"}
+var geminiThinkingVariantSuffixes = []string{"-low", "-medium", "-high", "-xhigh", "-tiered", "-sonar"}
 
 const (
 	geminiThinkingBudgetLowMax    = 1024
@@ -95,6 +96,10 @@ func geminiThinkingLevelFromClaudeBody(claudeBody []byte, thinking *antigravity.
 	case "medium":
 		return "medium"
 	case "high":
+		switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(claudeBody, "output_config.effort").String())) {
+		case "xhigh", "max":
+			return "xhigh"
+		}
 		return "high"
 	default:
 		return geminiThinkingLevelFromClaudeThinking(thinking)
@@ -161,9 +166,15 @@ func resolveGeminiThinkingVariantForLevel(account *Account, requestedModel strin
 		preferred = "high"
 	}
 	order := []string{preferred}
+	if preferred == "xhigh" {
+		order = append(order, "tiered-xhigh")
+	}
 	for _, level := range []string{"high", "medium", "low", "tiered"} {
 		if level != preferred {
 			order = append(order, level)
+		}
+		if level == "high" {
+			order = append(order, "tiered-high")
 		}
 	}
 	for _, level := range order {
@@ -182,4 +193,102 @@ func resolveGeminiThinkingVariantForLevel(account *Account, requestedModel strin
 		}
 	}
 	return "", false
+}
+
+// Antigravity serves these models only under one ID per thinking level
+// (gemini-4-carbon-low, -medium, -high, ...). A request for the bare model
+// gets the tiered ID matching its effort; a request for a tiered ID keeps the
+// level the ID names.
+var antigravityLevelFamilies = map[string][]string{
+	"gemini-4-argon":    {"low", "medium", "high"},
+	"gemini-4-carbon":   {"low", "medium", "high"},
+	"gemini-4-neon":     {"low", "medium", "high", "xhigh"},
+	"gemini-4-hydrogen": {"low", "medium", "high", "xhigh"},
+	"claude-opus-5-5":   {"low", "medium", "high"},
+	"claude-sonnet-5-5": {"low", "medium", "high"},
+}
+
+// resolveAntigravityLevelFamily maps a bare level-family model to the tiered
+// ID for level ("" when the request states no effort, which selects high).
+// A level the model lacks falls back to high. The account must list the bare
+// name; a mapping that aliases it to another model is honoured unchanged.
+func resolveAntigravityLevelFamily(account *Account, requestedModel string, level string) (string, bool) {
+	model := strings.TrimSpace(strings.TrimPrefix(requestedModel, "models/"))
+	levels, ok := antigravityLevelFamilies[model]
+	if !ok {
+		return "", false
+	}
+	mapped := mapAntigravityModel(account, model)
+	if mapped == "" || (mapped != model && !strings.HasPrefix(mapped, model+"-")) {
+		return "", false
+	}
+	for _, candidate := range levels {
+		if candidate == level {
+			return model + "-" + level, true
+		}
+	}
+	return model + "-high", true
+}
+
+// antigravityLevelFromEffort normalizes a client effort to a family level.
+func antigravityLevelFromEffort(effort string) string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "none", "minimal", "low":
+		return "low"
+	case "medium":
+		return "medium"
+	case "high":
+		return "high"
+	case "xhigh", "max":
+		return "xhigh"
+	}
+	return ""
+}
+
+func antigravityLevelFromBudget(budget float64) string {
+	switch {
+	case budget < 0:
+		return ""
+	case budget <= geminiThinkingBudgetLowMax:
+		return "low"
+	case budget <= geminiThinkingBudgetMediumMax:
+		return "medium"
+	default:
+		return "high"
+	}
+}
+
+// antigravityFamilyLevelFromClaudeBody reads the level a Claude Messages body
+// asks for: output_config.effort first, then thinking (disabled → low, a token
+// budget → its band). "" means the request states no level.
+func antigravityFamilyLevelFromClaudeBody(claudeBody []byte, thinking *antigravity.ThinkingConfig) string {
+	if level := antigravityLevelFromEffort(gjson.GetBytes(claudeBody, "output_config.effort").String()); level != "" {
+		return level
+	}
+	if thinking == nil {
+		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(thinking.Type), "disabled") {
+		return "low"
+	}
+	if thinking.BudgetTokens > 0 {
+		return antigravityLevelFromBudget(float64(thinking.BudgetTokens))
+	}
+	return ""
+}
+
+// antigravityFamilyLevelFromGeminiBody reads generationConfig.thinkingConfig of
+// a Gemini native body: thinkingLevel first, then thinkingBudget.
+func antigravityFamilyLevelFromGeminiBody(body []byte) string {
+	config := gjson.GetBytes(body, "generationConfig.thinkingConfig")
+	if level := antigravityLevelFromEffort(config.Get("thinkingLevel").String()); level != "" {
+		return level
+	}
+	if budget := config.Get("thinkingBudget"); budget.Exists() {
+		if budget.Num == 0 {
+			return "low"
+		}
+		return antigravityLevelFromBudget(budget.Num)
+	}
+	return ""
 }
