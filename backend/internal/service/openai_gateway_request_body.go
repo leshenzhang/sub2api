@@ -9,6 +9,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/MoeForge/moego/ojson"
@@ -2311,6 +2312,31 @@ func openAIGroupForcedServiceTier(ctx context.Context, account *Account, model s
 	return ""
 }
 
+func businessPromotionApplies(account *Account, model string, now time.Time) bool {
+	if account == nil || !account.IsOpenAIOAuth() || !now.Before(time.Date(2027, 1, 1, 8, 0, 0, 0, time.UTC)) {
+		return false
+	}
+	// Team is the legacy upstream plan identifier for ChatGPT Business.
+	switch account.GetCredential("plan_type") {
+	case "business", "team":
+	default:
+		return false
+	}
+	switch normalizeKnownOpenAICodexModel(model) {
+	case "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna":
+		return true
+	}
+	return false
+}
+
+func plusRejectsFastTier(account *Account, tier string) bool {
+	if account == nil || !account.IsOpenAIOAuth() || account.GetCredential("plan_type") != "plus" {
+		return false
+	}
+	tier = normalizedOpenAIServiceTierValue(tier)
+	return tier == OpenAIFastTierPriority || tier == OpenAIFastTierUltrafast
+}
+
 // applyOpenAIFastPolicyToBody applies the OpenAI fast policy to a raw request
 // body. When action=filter it removes the service_tier field; when
 // action=block it returns (body, *OpenAIFastBlockedError). On pass it
@@ -2339,12 +2365,22 @@ func (s *OpenAIGatewayService) applyOpenAIFastPolicyToBody(ctx context.Context, 
 		}
 		body = updated
 	}
+	if businessPromotionApplies(account, model, time.Now()) {
+		updated, err := sjson.SetBytes(body, "service_tier", OpenAIFastTierPriority)
+		if err != nil {
+			return body, err
+		}
+		body = updated
+	}
 	rawTier := gjson.GetBytes(body, "service_tier").String()
 	if rawTier == "" {
 		if s.shouldForceOpenAIFastPriorityForMissingTier(ctx, account, model) {
 			updated, err := sjson.SetBytes(body, "service_tier", OpenAIFastTierPriority)
 			if err != nil {
 				return body, fmt.Errorf("force missing service_tier priority on body: %w", err)
+			}
+			if plusRejectsFastTier(account, OpenAIFastTierPriority) {
+				return body, nil
 			}
 			return updated, nil
 		}
@@ -2355,6 +2391,9 @@ func (s *OpenAIGatewayService) applyOpenAIFastPolicyToBody(ctx context.Context, 
 		return body, nil
 	}
 	action, errMsg := s.evaluateOpenAIFastPolicy(ctx, account, model, normTier)
+	if action != BetaPolicyActionBlock && (plusRejectsFastTier(account, normTier) || (action == OpenAIFastPolicyActionForcePriority && plusRejectsFastTier(account, OpenAIFastTierPriority))) {
+		return sjson.DeleteBytes(body, "service_tier")
+	}
 	switch action {
 	case BetaPolicyActionBlock:
 		msg := errMsg
@@ -2460,58 +2499,11 @@ func (s *OpenAIGatewayService) applyOpenAIFastPolicyToWSResponseCreate(
 	if frameType != "response.create" {
 		return frame, nil, nil
 	}
-	if forcedTier := openAIGroupForcedServiceTier(ctx, account, model); forcedTier != "" {
-		updated, err := sjson.SetBytes(frame, "service_tier", forcedTier)
-		if err != nil {
-			return frame, nil, fmt.Errorf("force group service_tier %s in ws frame: %w", forcedTier, err)
-		}
-		frame = updated
+	updated, err := s.applyOpenAIFastPolicyToBody(ctx, account, model, frame)
+	if blocked, ok := err.(*OpenAIFastBlockedError); ok {
+		return updated, blocked, nil
 	}
-	rawTier := gjson.GetBytes(frame, "service_tier").String()
-	if rawTier == "" {
-		if s.shouldForceOpenAIFastPriorityForMissingTier(ctx, account, model) {
-			updated, err := sjson.SetBytes(frame, "service_tier", OpenAIFastTierPriority)
-			if err != nil {
-				return frame, nil, fmt.Errorf("force missing service_tier priority in ws frame: %w", err)
-			}
-			return updated, nil, nil
-		}
-		return frame, nil, nil
-	}
-	normTier := normalizedOpenAIServiceTierValue(rawTier)
-	if normTier == "" {
-		return frame, nil, nil
-	}
-	action, errMsg := s.evaluateOpenAIFastPolicy(ctx, account, model, normTier)
-	switch action {
-	case BetaPolicyActionBlock:
-		msg := errMsg
-		if msg == "" {
-			msg = fmt.Sprintf("openai service_tier=%s is not allowed for model %s", normTier, model)
-		}
-		return frame, &OpenAIFastBlockedError{Message: msg}, nil
-	case BetaPolicyActionFilter:
-		trimmed, err := sjson.DeleteBytes(frame, "service_tier")
-		if err != nil {
-			return frame, nil, fmt.Errorf("strip service_tier from ws frame: %w", err)
-		}
-		return trimmed, nil, nil
-	case OpenAIFastPolicyActionForcePriority:
-		updated, err := sjson.SetBytes(frame, "service_tier", OpenAIFastTierPriority)
-		if err != nil {
-			return frame, nil, fmt.Errorf("force service_tier priority in ws frame: %w", err)
-		}
-		return updated, nil, nil
-	default:
-		if normTier == rawTier {
-			return frame, nil, nil
-		}
-		updated, err := sjson.SetBytes(frame, "service_tier", normTier)
-		if err != nil {
-			return frame, nil, fmt.Errorf("normalize service_tier in ws frame: %w", err)
-		}
-		return updated, nil, nil
-	}
+	return updated, nil, err
 }
 
 // newOpenAIFastPolicyWSEventID returns a Realtime-style event_id for a
