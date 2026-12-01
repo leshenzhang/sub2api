@@ -2111,6 +2111,20 @@ func (s *OpenAIGatewayService) SelectAccountWithScheduler(
 	return s.selectAccountWithScheduler(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, "", "", requireCompact, PlatformOpenAI, false, true)
 }
 
+// WithOpenAITrustedTargetAccount attaches an authenticated internal routing target.
+// Callers must derive accountID from a trusted authorization decision, never HTTP headers.
+func WithOpenAITrustedTargetAccount(ctx context.Context, accountID int64) context.Context {
+	return context.WithValue(ctx, openAITrustedTargetAccountKey{}, accountID)
+}
+
+type openAITrustedTargetAccountKey struct{}
+
+// OpenAITrustedTargetAccount returns the configured target, including invalid IDs.
+func OpenAITrustedTargetAccount(ctx context.Context) (int64, bool) {
+	id, ok := ctx.Value(openAITrustedTargetAccountKey{}).(int64)
+	return id, ok
+}
+
 // SelectAccountWithSchedulerForCapability 按能力要求调度账号。
 // previousResponseCanMove 表示首包 input 可自行重建工具续链，previous_response_id 允许跨账号迁移
 // （粘性加权模式下改为加权偏好而非硬粘连）。
@@ -2131,6 +2145,46 @@ func (s *OpenAIGatewayService) SelectAccountWithSchedulerForCapability(
 	platform := PlatformOpenAI
 	if len(platformOverride) > 0 {
 		platform = platformOverride[0]
+	}
+	if target, locked := OpenAITrustedTargetAccount(ctx); locked {
+		decision := OpenAIAccountScheduleDecision{}
+		if target <= 0 || groupID == nil || NormalizeOpenAICompatiblePlatform(platform) != PlatformOpenAI {
+			return nil, decision, ErrNoAvailableAccounts
+		}
+		if _, excluded := excludedIDs[target]; excluded {
+			return nil, decision, ErrNoAvailableAccounts
+		}
+		accounts, err := s.listSchedulableAccounts(ctx, groupID, PlatformOpenAI)
+		if err != nil {
+			return nil, decision, err
+		}
+		filtered := cloneExcludedAccountIDs(excludedIDs)
+		if filtered == nil {
+			filtered = make(map[int64]struct{})
+		}
+		found := false
+		for i := range accounts {
+			a := &accounts[i]
+			if a.ID == target && a.IsOpenAIOAuth() && !a.IsShadow() && openAIStickyAccountMatchesGroup(a, groupID) {
+				found = true
+			} else {
+				filtered[a.ID] = struct{}{}
+			}
+		}
+		if !found {
+			return nil, decision, ErrNoAvailableAccounts
+		}
+		selection, decision, err := s.selectAccountWithSchedulerBySize(ctx, groupID, previousResponseID, sessionHash, requestedModel, filtered, requiredTransport, requiredCapability, "", requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+		if err != nil {
+			return selection, decision, err
+		}
+		if selection == nil || selection.Account == nil || selection.Account.ID != target || !selection.Account.IsOpenAIOAuth() || selection.Account.IsShadow() || !openAIStickyAccountMatchesGroup(selection.Account, groupID) {
+			if selection != nil && selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
+			return nil, decision, ErrNoAvailableAccounts
+		}
+		return selection, decision, nil
 	}
 	return s.selectAccountWithScheduler(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, "", requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
 }

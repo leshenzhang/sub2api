@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -18,7 +19,9 @@ import (
 	_ "github.com/Wei-Shaw/sub2api/ent/runtime"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/server"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/setup"
 	"github.com/Wei-Shaw/sub2api/internal/web"
@@ -132,6 +135,19 @@ func runSetupServer() {
 }
 
 func runMainServer() {
+	localPath, localID := os.Getenv("SUB2API_LOCAL_AUTH_SOCKET"), os.Getenv("SUB2API_LOCAL_AUTH_KEY_ID")
+	localHash, backingKey := os.Getenv("SUB2API_LOCAL_AUTH_TOKEN_SHA256"), os.Getenv("SUB2API_LOCAL_AUTH_BACKING_KEY")
+	if (localPath == "") != (localID == "") || (localPath == "") != (localHash == "") || (localPath == "") != (backingKey == "") {
+		log.Fatal("local auth requires socket and key ID")
+	}
+	if localID != "" {
+		id, err := strconv.ParseInt(localID, 10, 64)
+		if err != nil || id <= 0 {
+			log.Fatal("invalid local auth key ID")
+		}
+		ctxkey.ConfigureLocalAuthID(id)
+	}
+
 	cfg, err := config.LoadForBootstrap()
 	if err != nil {
 		log.Fatalf("Failed to load config: %v", err)
@@ -166,6 +182,20 @@ func runMainServer() {
 			// usable and administrators can still disable the feature (#4560).
 			log.Printf("Prompt Audit started in degraded state: %v", err)
 		}
+	}
+
+	if localPath != "" {
+		localServer, listener, err := server.NewLocalAuthServer(localPath, app.Server.Handler, localHash, backingKey)
+		if err != nil {
+			log.Fatalf("local auth listener: %v", err)
+		}
+		defer listener.Close()
+		defer localServer.Close()
+		go func() {
+			if err := localServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Fatalf("local auth server: %v", err)
+			}
+		}()
 	}
 
 	// 启动服务器

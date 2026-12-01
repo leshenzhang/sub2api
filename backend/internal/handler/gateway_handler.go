@@ -312,6 +312,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	} else if apiKey.Group != nil {
 		platform = apiKey.Group.Platform
 	}
+	targetID, trustedTarget := service.AnthropicTrustedTargetAccount(c.Request.Context())
+	if trustedTarget && platform != service.PlatformAnthropic {
+		h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "No available accounts", streamStarted)
+		return
+	}
 	sessionKey := sessionHash
 	if platform == service.PlatformGemini && sessionHash != "" {
 		sessionKey = "gemini:" + sessionHash
@@ -468,6 +473,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			if vetoed {
 				if accountReleaseFunc != nil {
 					accountReleaseFunc()
+				}
+				if trustedTarget {
+					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "No available accounts", streamStarted)
+					return
 				}
 				reqLog.Debug("gateway.account_slot_profit_vetoed", zap.Int64("account_id", account.ID), zap.String("reason", reason))
 				if fs.RecordProfitVeto(account.ID) == FailoverExhausted {
@@ -928,6 +937,16 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				attemptedAccountIDs = append(attemptedAccountIDs, account.ID)
 			}
 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
+			if trustedTarget && (account == nil || account.ID != targetID || !account.IsAnthropicOAuthOrSetupToken() || !account.IsSchedulable() || (account.IsCustomBaseURLEnabled() && account.GetCustomBaseURL() != "")) {
+				if queueRelease != nil {
+					queueRelease()
+				}
+				if accountReleaseFunc != nil {
+					accountReleaseFunc()
+				}
+				h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "No available accounts", streamStarted)
+				return
+			}
 			writerSizeBeforeForward := c.Writer.Size()
 			if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
 				result, err = h.antigravityGatewayService.Forward(requestCtx, c, account, attemptBody, hasBoundSession)
@@ -1008,6 +1027,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 
 			if err != nil {
+				if trustedTarget {
+					if !gatewayForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err) {
+						h.ensureForwardErrorResponse(c, streamStarted)
+					}
+					return
+				}
 				// Beta policy block: return 400 immediately, no failover
 				var betaBlockedErr *service.BetaBlockedError
 				if errors.As(err, &betaBlockedErr) {
