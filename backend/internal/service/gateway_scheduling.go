@@ -21,6 +21,73 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 )
 
+type anthropicTrustedTargetKey struct{}
+
+func WithAnthropicTrustedTargetAccount(ctx context.Context, id int64) context.Context {
+	return context.WithValue(ctx, anthropicTrustedTargetKey{}, id)
+}
+
+func AnthropicTrustedTargetAccount(ctx context.Context) (int64, bool) {
+	id, ok := ctx.Value(anthropicTrustedTargetKey{}).(int64)
+	return id, ok
+}
+
+func (s *GatewayService) selectAnthropicTrustedTarget(ctx context.Context, groupID *int64, sessionHash, model string, excluded map[int64]struct{}, id int64) (*AccountSelectionResult, error) {
+	if id <= 0 || groupID == nil || *groupID <= 0 {
+		return nil, ErrNoAvailableAccounts
+	}
+	if _, found := excluded[id]; found {
+		return nil, ErrNoAvailableAccounts
+	}
+	group, resolvedID, err := s.checkClaudeCodeRestriction(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	if resolvedID == nil || *resolvedID != *groupID {
+		return nil, ErrNoAvailableAccounts
+	}
+	ctx = s.withGroupContext(ctx, group)
+	ctx = s.withGatewayProfitControlGate(ctx, groupID)
+	if s.checkChannelPricingRestriction(ctx, groupID, model) {
+		return nil, ErrNoAvailableAccounts
+	}
+	ctx, platform, forced, err := s.resolvePlatform(ctx, groupID, group, model)
+	if err != nil {
+		return nil, err
+	}
+	if platform != PlatformAnthropic {
+		return nil, ErrNoAvailableAccounts
+	}
+	accounts, mixed, err := s.listSchedulableAccounts(ctx, groupID, platform, forced)
+	if err != nil {
+		return nil, err
+	}
+	ctx = s.withWindowCostPrefetch(ctx, accounts)
+	ctx = s.withRPMPrefetch(ctx, accounts)
+	for i := range accounts {
+		a := &accounts[i]
+		if a.ID != id || !a.IsAnthropicOAuthOrSetupToken() || (a.IsCustomBaseURLEnabled() && a.GetCustomBaseURL() != "") || !s.isAccountSchedulableForSelection(a) || !s.isGatewayAccountProfitEligible(ctx, a) || !s.isAccountAllowedForPlatform(a, platform, mixed) || (model != "" && !s.isModelSupportedByAccountWithContext(ctx, a, model)) || (s.needsUpstreamChannelRestrictionCheck(ctx, groupID) && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, a, model)) || !s.isAccountSchedulableForModelSelection(ctx, a, model) || !s.isAccountSchedulableForQuota(a) || !s.isAccountSchedulableForWindowCost(ctx, a, false) || !s.isAccountSchedulableForRPM(ctx, a, false) {
+			continue
+		}
+		slot, err := s.tryAcquireAccountSlot(ctx, a.ID, a.Concurrency)
+		if err != nil {
+			return nil, err
+		}
+		if !s.checkAndRegisterSession(ctx, a, sessionHash) {
+			if slot.Acquired && slot.ReleaseFunc != nil {
+				slot.ReleaseFunc()
+			}
+			return nil, ErrNoAvailableAccounts
+		}
+		if slot.Acquired {
+			return s.newSelectionResult(ctx, groupID, a, true, slot.ReleaseFunc, nil)
+		}
+		cfg := s.schedulingConfig()
+		return s.newSelectionResult(ctx, groupID, a, false, nil, &AccountWaitPlan{AccountID: a.ID, MaxConcurrency: a.Concurrency, Timeout: cfg.FallbackWaitTimeout, MaxWaiting: cfg.FallbackMaxWaiting})
+	}
+	return nil, ErrNoAvailableAccounts
+}
+
 // SelectAccount 选择账号（粘性会话+优先级）
 func (s *GatewayService) SelectAccount(ctx context.Context, groupID *int64, sessionHash string) (*Account, error) {
 	return s.SelectAccountForModel(ctx, groupID, sessionHash, "")
@@ -113,6 +180,9 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 // metadataUserID: 用于客户端亲和调度，从中提取客户端 ID
 // sub2apiUserID: 系统用户 ID，用于二维亲和调度
 func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (*AccountSelectionResult, error) {
+	if id, ok := AnthropicTrustedTargetAccount(ctx); ok {
+		return s.selectAnthropicTrustedTarget(ctx, groupID, sessionHash, requestedModel, excludedIDs, id)
+	}
 	// 调试日志：记录调度入口参数
 	excludedIDsList := make([]int64, 0, len(excludedIDs))
 	for id := range excludedIDs {
